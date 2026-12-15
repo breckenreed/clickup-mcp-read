@@ -174,7 +174,11 @@ test('search_tasks carries the rewritten description', async () => {
   const comments = tools.find((t) => t.name === 'task_comments');
 
   assert.match(search.description, /Pick ONE of three modes/);
-  assert.match(comments.description, /call get_task_activity/);
+  // ClickUp refuses task history to personal tokens, so neither description
+  // may promise it.
+  const activity = tools.find((t) => t.name === 'get_task_activity');
+  assert.match(comments.description, /comments ONLY/);
+  assert.match(activity.description, /REFUSES system events/);
 });
 
 test('a write tool named directly is refused, not forwarded', async () => {

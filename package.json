@@ -1,7 +1,7 @@
 {
   "name": "clickup-mcp-read",
   "version": "1.2.0",
-  "description": "Strictly read-only ClickUp MCP server. Wraps @twofeetup/clickup-mcp, removes every write path, and adds one-call reads: subtask tree, full task activity, full task, list statuses, custom fields, comment threads, time in status.",
+  "description": "Strictly read-only ClickUp MCP server. Wraps @twofeetup/clickup-mcp, removes every write path, and adds one-call reads: subtask tree, task comments as one log, full task, list statuses, custom fields, comment threads, time in status.",
   "type": "module",
   "bin": {
     "clickup-mcp-read": "src/index.mjs"

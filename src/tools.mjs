@@ -152,17 +152,16 @@ export const NATIVE_TOOLS = [
   {
     name: 'get_task_activity',
     description:
-      'Read the FULL activity log of a task in ONE call (READ-ONLY): every ' +
-      'system event — status changes, due/start date moves, assignees, ' +
-      'watchers, tags, priority, name and description edits, custom fields, ' +
-      'list/folder moves, attachments, checklists, time estimates, task ' +
-      'relationships — merged with the comments into one chronological view ' +
-      'with who did what and when. Use this for any question about the ' +
-      'history of a task ("who changed the deadline", "when did it move to in ' +
-      'progress", "who assigned this", "what happened last week"). ' +
-      'task_comments only returns comments and answers none of those.',
+      'Read the comments on a task as one chronological log, plus the system ' +
+      'events (status changes, due date moves, assignees, tags, custom ' +
+      'fields) when ClickUp releases them (READ-ONLY). ClickUp currently ' +
+      'REFUSES system events to personal API tokens, so expect comments only; ' +
+      'the output says when events are missing. Do not rely on this to find ' +
+      'out who changed a deadline, status or assignee, or when: if the events ' +
+      'are missing, do not retry, and tell the user that history is visible ' +
+      'only in the ClickUp app. For the current values call get_task.',
     annotations: {
-      title: 'Full task activity log',
+      title: 'Task activity log',
       readOnlyHint: true,
       destructiveHint: false,
       idempotentHint: true,
@@ -190,7 +189,8 @@ export const NATIVE_TOOLS = [
           type: 'array',
           items: { type: 'string' },
           description:
-            'Only return these event kinds. Use the raw ClickUp field names: ' +
+            'Only return these event kinds; all but comment need the system ' +
+            'events ClickUp may refuse. Use the raw ClickUp field names: ' +
             'status, assignee_add, assignee_rem, watcher_add, watcher_rem, ' +
             'due_date, start_date, priority, tag, name, content, comment, ' +
             'section_moved, subcategory, attachment, checklist, ' +
@@ -333,9 +333,9 @@ export const DESCRIPTION_OVERRIDES = {
     'server cannot post comments. Identify the task with taskId (preferred, ' +
     'handles regular AND custom ids), or taskName plus listName. Use start / ' +
     'startId to page.\n' +
-    'This returns comments ONLY. For the history of a task — status changes, ' +
-    'due-date moves, assignees, tags, priority, custom fields — call ' +
-    'get_task_activity, which returns those events and the comments together. ' +
+    'This returns comments ONLY, not who changed the status, deadline or ' +
+    'assignee. get_task_activity adds those events only when ClickUp releases ' +
+    'them, which it currently does not for personal tokens. ' +
     'For the threaded replies under a comment call get_comment_replies.' +
     TASK_ID_NOTE,
   task_time_tracking:

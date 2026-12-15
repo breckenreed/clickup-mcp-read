@@ -10,10 +10,10 @@
  *      ClickUp — see the read-only policy below;
  *   2. adds `get_task_tree`, implemented here, which reads a task and ALL of
  *      its nested subtasks at every depth in one call;
- *   3. adds `get_task_activity`, which reads the full activity log of a task —
- *      every system event (status changes, due-date moves, assignees, tags,
- *      priority, custom fields, moves, attachments, ...) merged with the
- *      comments, in one chronological view;
+ *   3. adds `get_task_activity`, the comments on a task merged with its system
+ *      events (status changes, due-date moves, assignees, ...) in one
+ *      chronological view. ClickUp currently refuses the events to personal
+ *      tokens, which leaves the comments;
  *   4. adds `get_task`, one task as a compact card with its full markdown
  *      description, and `get_list_statuses`, the statuses a list allows;
  *   5. adds the smaller reads in extra.mjs: custom fields, comment replies,
@@ -86,10 +86,14 @@
  * this deadline", "when did it go to in progress", "who added that tag" are
  * unanswerable — the events that carry those answers live in ClickUp's task
  * history, which the documented v2 API does not expose at all. ClickUp's own
- * web app reads them from `GET /v1/task/{id}/history`, which a personal token
- * can call, so this tool pages that endpoint, merges the result with the
- * comments, and renders one chronological log. The endpoint is undocumented, so
- * a failure there is not fatal: the tool degrades to comments plus a note.
+ * web app reads them from `GET /v1/task/{id}/history`, and a personal token
+ * used to be able to call it, so this tool pages that endpoint, merges the
+ * result with the comments, and renders one chronological log.
+ *
+ * As of December 2026 ClickUp answers a personal token there with 400 JWT_008
+ * "Auth header missing". A failure is not fatal: the tool returns the comments
+ * and says the events are missing. The request is still made, so the events
+ * come back by themselves if ClickUp ever allows them again.
  *
  * A read-only server is not a substitute for a read-only token. ClickUp issues
  * one personal token with full account rights, so anything else holding that
@@ -531,8 +535,9 @@ async function getTaskActivity(args) {
   } catch (err) {
     historyNote =
       `System events unavailable (${err.message}). ` +
-      'ClickUp\'s history endpoint is undocumented and can be blocked for ' +
-      'some tokens or plans; comments below are unaffected.';
+      'ClickUp does not release them to this token, so do not retry: status, ' +
+      'deadline and assignee changes are visible only in the ClickUp app. ' +
+      'Comments are unaffected.';
     log(`task history failed for ${realId}: ${err.message}`);
   }
 
