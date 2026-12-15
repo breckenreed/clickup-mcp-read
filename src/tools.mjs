@@ -6,6 +6,50 @@
  * touching the network: everything here is a pure function of its arguments.
  */
 
+import { EXTRA_TOOL_NAMES, EXTRA_TOOLS } from './extra.mjs';
+
+// ── Id formats ─────────────────────────────────────────────────────────────
+//
+// Docs, doc pages and chat channels share one id shape: a lowercase workspace
+// prefix that contains a digit, a dash, and a number ("2kxuzqnn-872"). Task
+// ids never look like that: they are bare ("86capt3b") or carry an uppercase,
+// letters-only custom prefix ("DEV-123"). Handing a doc id to a task endpoint
+// gets back 401 "Team not authorized" (OAUTH_027), which reads like a bad
+// token, so agents retry or blame the key instead of switching tools.
+export const DOC_LIKE_ID = /^(?=[a-z0-9]*\d)[a-z0-9]{6,}-\d+$/;
+
+// Every argument that names a task, in this server's tools and upstream's.
+// Folded, so task_id and taskID are caught as well as taskId.
+const TASK_ID_KEYS = new Set(['taskid', 'taskids', 'customtaskid', 'task']);
+
+export function findDocLikeTaskId(name, args) {
+  if (!args || typeof args !== 'object') return null;
+  // A bare `id` is a task id only on the tools that declare taskId.
+  const bareId = NATIVE_ARG_SPECS.get(name)?.props.taskId !== undefined;
+  for (const [key, value] of Object.entries(args)) {
+    const fold = foldKey(key);
+    if (!TASK_ID_KEYS.has(fold) && !(bareId && fold === 'id')) continue;
+    const values = Array.isArray(value) ? value : String(value ?? '').split(',');
+    const found = values.map((v) => String(v).trim()).find((v) => DOC_LIKE_ID.test(v));
+    if (found) return found;
+  }
+  return null;
+}
+
+export const docIdRefusal = (name, id, { documentSupport = false } = {}) =>
+  `${name}: "${id}" is a doc, page or chat id, not a task id, so ClickUp ` +
+  'would answer 401 "Team not authorized". ' +
+  (documentSupport
+    ? `For a doc, call manage_document_page with action "list" and documentId ` +
+      `"${id}" to see its pages, then action "get" with the page ids to read them. `
+    : 'Reading docs is switched off on this server: the user can turn it on by ' +
+      'setting DOCUMENT_SUPPORT=true. ') +
+  'Task ids look like "86capt3b" or "DEV-123".';
+
+const TASK_ID_NOTE =
+  '\nTask ids look like "86capt3b", or "DEV-123" for a custom id. An id like ' +
+  '"2kxuzqnn-872" is a doc, page or chat id, not a task.';
+
 export const NATIVE_TOOLS = [
   {
     name: 'get_task',
@@ -32,7 +76,7 @@ export const NATIVE_TOOLS = [
           type: 'string',
           description:
             'REQUIRED: id of the task, e.g. "86capt3b". A prefixed custom id ' +
-            'like "DEV-123" works too.',
+            'like "DEV-123" works too. NOT a doc id like "2kxuzqnn-872".',
         },
         include_list_statuses: {
           type: 'boolean',
@@ -91,7 +135,7 @@ export const NATIVE_TOOLS = [
           type: 'string',
           description:
             'REQUIRED: id of the root task, e.g. "86capt3b". Works with both ' +
-            'regular and custom ids.',
+            'regular and custom ids. NOT a doc id like "2kxuzqnn-872".',
         },
         include_closed: {
           type: 'boolean',
@@ -131,7 +175,7 @@ export const NATIVE_TOOLS = [
           type: 'string',
           description:
             'REQUIRED: id of the task, e.g. "86capt3b". Works with both ' +
-            'regular and custom ids.',
+            'regular and custom ids. NOT a doc id like "2kxuzqnn-872".',
         },
         limit: {
           type: 'number',
@@ -248,7 +292,10 @@ export function resolveAllowedTools(env = {}) {
 
   let names = [...policy.keys()];
   const requested = parseToolList(env.ENABLED_TOOLS);
-  const ignored = requested.filter((name) => !policy.has(name));
+  const ignored = requested.filter(
+    (name) =>
+      !policy.has(name) && !NATIVE_TOOL_NAMES.has(name) && !EXTRA_TOOL_NAMES.has(name),
+  );
   if (requested.length) names = names.filter((name) => requested.includes(name));
 
   const denied = parseToolList(env.DISABLED_TOOLS);
@@ -279,7 +326,8 @@ export const DESCRIPTION_OVERRIDES = {
     'For the full details or description of one known task, prefer get_task, ' +
     'which returns a compact card instead of the raw object.\n' +
     'For the subtasks of a task do NOT use this tool — call get_task_tree, ' +
-    'which returns the whole nested tree in one compact call.',
+    'which returns the whole nested tree in one compact call.' +
+    TASK_ID_NOTE,
   task_comments:
     'Read the comments on a task (READ-ONLY). The only action is "get" — this ' +
     'server cannot post comments. Identify the task with taskId (preferred, ' +
@@ -287,13 +335,16 @@ export const DESCRIPTION_OVERRIDES = {
     'startId to page.\n' +
     'This returns comments ONLY. For the history of a task — status changes, ' +
     'due-date moves, assignees, tags, priority, custom fields — call ' +
-    'get_task_activity, which returns those events and the comments together.',
+    'get_task_activity, which returns those events and the comments together. ' +
+    'For the threaded replies under a comment call get_comment_replies.' +
+    TASK_ID_NOTE,
   task_time_tracking:
     'Read tracked time (READ-ONLY). Two actions: "get_entries" for the entries ' +
     'on one task (optionally filtered by startDate / endDate, which accept ' +
     'natural language like "last week"), and "get_current" for the timer ' +
     'running right now. This server cannot start or stop timers, or add or ' +
-    'delete entries.',
+    'delete entries.' +
+    TASK_ID_NOTE,
   operate_tags:
     'List the tags defined in a space (READ-ONLY). The only action is "list", ' +
     'with scope "space" and a spaceId or spaceName. This server cannot create, ' +
@@ -303,11 +354,14 @@ export const DESCRIPTION_OVERRIDES = {
     'List and discover ClickUp documents (READ-ONLY). Filter by parent_id plus ' +
     'parent_type (SPACE, FOLDER, LIST, TASK, WORKSPACE), by creator, or by id; ' +
     'page with limit and next_cursor. Detail levels: minimal, standard, ' +
-    'detailed.',
+    'detailed. Doc ids look like "2kxuzqnn-872"; read one with ' +
+    'manage_document_page, never with the task tools.',
   manage_document_page:
     'Read the pages of a ClickUp document (READ-ONLY, despite the name). Two ' +
     'actions: "list" for the page index of a document, and "get" for the ' +
-    'content of one or more pages. This server cannot create or edit pages.',
+    'content of one or more pages. To read a doc, "list" with its documentId, ' +
+    'then "get" with the page ids; both look like "2kxuzqnn-872". This server ' +
+    'cannot create or edit pages.',
 };
 
 // Appended, not replaced: upstream's own text is still accurate for these, and
@@ -427,12 +481,21 @@ export function decorateChildTools(tools, allowed = new Map()) {
 // Returns null when the call may proceed, or the text to refuse it with. Every
 // call is checked, including for tools the child would happily run: a client
 // can name a tool it was never offered in tools/list.
-export function readOnlyRefusal(name, args, allowed = new Map()) {
-  if (NATIVE_TOOL_NAMES.has(name)) return null; // the native tools only read
+export function readOnlyRefusal(name, args, allowed = new Map(), extras = new Set()) {
+  // Implemented here, over a helper that can only GET.
+  if (NATIVE_TOOL_NAMES.has(name) || extras.has(name)) return null;
+  if (EXTRA_TOOL_NAMES.has(name)) {
+    return (
+      `${name} is switched off on this server.` +
+      (name === 'read_chat'
+        ? ' The user can turn it on by setting CHAT_SUPPORT=true.'
+        : ' ENABLED_TOOLS or DISABLED_TOOLS excludes it.')
+    );
+  }
 
   const policy = allowed.get(name);
   if (!policy) {
-    const offered = [...allowed.keys(), ...NATIVE_TOOL_NAMES].join(', ');
+    const offered = [...allowed.keys(), ...NATIVE_TOOL_NAMES, ...extras].join(', ');
     return (
       `${name} is not available: this ClickUp server is READ-ONLY and exposes ` +
       `no tool that creates, updates or deletes anything. Do not retry it, and ` +
@@ -476,13 +539,17 @@ export const foldKey = (key) => String(key).toLowerCase().replace(/[^a-z0-9]/g, 
 // candidates in order; the first one the tool actually declares wins, so a
 // bare `id` is a taskId for the task tools and a listId for the list one.
 export const ARG_SYNONYMS = {
-  id: ['taskId', 'listId'],
-  task: ['taskId'],
+  id: ['taskId', 'listId', 'commentId'],
+  task: ['taskId', 'taskIds'],
+  taskid: ['taskId', 'taskIds'],
   list: ['listId'],
+  comment: ['commentId'],
+  channel: ['channelId'],
+  message: ['messageId'],
 };
 
 const NATIVE_ARG_SPECS = new Map(
-  NATIVE_TOOLS.map((tool) => {
+  [...NATIVE_TOOLS, ...EXTRA_TOOLS].map((tool) => {
     const props = tool.inputSchema?.properties || {};
     const byFold = new Map(
       Object.keys(props).map((name) => [foldKey(name), name]),
@@ -503,6 +570,15 @@ export function coerceArg(value, type) {
     if (v === 'false' || v === 'no' || v === '0') return false;
   }
   if (type === 'array' && typeof value === 'string') {
+    // A model that serialises the array itself sends JSON, not a list.
+    if (value.trim().startsWith('[')) {
+      try {
+        const parsed = JSON.parse(value);
+        if (Array.isArray(parsed)) return parsed;
+      } catch {
+        /* not JSON after all: fall through to the comma split */
+      }
+    }
     return value.split(',').map((part) => part.trim()).filter(Boolean);
   }
   if (type === 'array' && !Array.isArray(value)) return [value];

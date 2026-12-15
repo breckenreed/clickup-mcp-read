@@ -16,8 +16,12 @@
  *      comments, in one chronological view;
  *   4. adds `get_task`, one task as a compact card with its full markdown
  *      description, and `get_list_statuses`, the statuses a list allows;
- *   5. rewrites the `search_tasks` description, whose "Works 3 ways" phrasing
- *      reliably walks smaller models into a dead end (see below).
+ *   5. adds the smaller reads in extra.mjs: custom fields, comment replies,
+ *      list comments, time in status, the current user and, opt-in, chat;
+ *   6. rewrites the `search_tasks` description, whose "Works 3 ways" phrasing
+ *      reliably walks smaller models into a dead end (see below), and refuses
+ *      a doc id handed to a task tool before ClickUp answers it with a
+ *      misleading 401.
  *
  * Why a separate server rather than a flag
  * ----------------------------------------
@@ -127,15 +131,18 @@ import {
 } from './format.mjs';
 import {
   decorateChildTools,
+  docIdRefusal,
+  findDocLikeTaskId,
   NATIVE_TOOLS,
   NATIVE_TOOL_NAMES,
   normaliseArgs,
   readOnlyRefusal,
   resolveAllowedTools,
 } from './tools.mjs';
+import { EXTRA_TOOLS, makeExtraHandlers, resolveExtraTools } from './extra.mjs';
 
 const require = createRequire(import.meta.url);
-const VERSION = '1.1.0';
+const VERSION = '1.2.0';
 
 if (process.argv.includes('--help') || process.argv.includes('-h')) {
   process.stderr.write(
@@ -150,7 +157,8 @@ if (process.argv.includes('--help') || process.argv.includes('-h')) {
       '                    read-only set, never add a write tool back\n' +
       '  DISABLED_TOOLS    comma-separated blocklist\n' +
       '  REQUEST_SPACING   ms between ClickUp API calls (default 100)\n' +
-      '  DOCUMENT_SUPPORT  "true" to expose the read-only document tools\n\n' +
+      '  DOCUMENT_SUPPORT  "true" to expose the read-only document tools\n' +
+      '  CHAT_SUPPORT      "true" to expose read_chat (includes direct messages)\n\n' +
       'See https://github.com/breckenreed/clickup-mcp-read\n',
   );
   process.exit(0);
@@ -161,7 +169,20 @@ if (process.argv.includes('--version') || process.argv.includes('-v')) {
   process.exit(0);
 }
 
-const log = (...parts) => console.error('[clickup-mcp-read]', ...parts);
+// Last line of defence for the token: everything this process writes — tool
+// results, relayed child output, logs — passes through redact(). ClickUp error
+// bodies are quoted into messages, and nothing guarantees an API (or upstream)
+// never echoes the Authorization header back.
+const SECRET = String(process.env.CLICKUP_API_KEY || '').trim();
+const TOKEN_SHAPE = /pk_[A-Za-z0-9_]{16,}/g;
+function redact(text) {
+  let out = String(text);
+  if (SECRET.length >= 8) out = out.split(SECRET).join('[redacted]');
+  return out.replace(TOKEN_SHAPE, 'pk_[redacted]');
+}
+
+const log = (...parts) =>
+  console.error(redact(['[clickup-mcp-read]', ...parts].join(' ')));
 
 // ── Configuration ──────────────────────────────────────────────────────────
 
@@ -184,6 +205,8 @@ if (ignored.length) {
   );
 }
 const allowedTools = [...ALLOWED_TOOLS.keys()];
+const ACTIVE_EXTRAS = resolveExtraTools(process.env);
+const DOCUMENT_SUPPORT = ALLOWED_TOOLS.has('manage_document_page');
 
 const missing = ['CLICKUP_API_KEY', 'CLICKUP_TEAM_ID'].filter(
   (key) => !String(process.env[key] || '').trim(),
@@ -298,8 +321,12 @@ childEnv.ENABLE_SSE = 'false';
 childEnv.ENABLE_STDIO = 'true';
 
 const child = spawn(process.execPath, [childEntry], {
-  stdio: ['pipe', 'pipe', 'inherit'], // child stderr flows to ours, for host logs
+  stdio: ['pipe', 'pipe', 'pipe'], // child stderr is relayed, redacted, below
   env: childEnv,
+});
+
+createInterface({ input: child.stderr, crlfDelay: Infinity }).on('line', (line) => {
+  process.stderr.write(`${redact(line)}\n`);
 });
 
 child.on('error', (err) => {
@@ -314,6 +341,7 @@ const CLICKUP_API = `${CLICKUP_ORIGIN}/api/v2`;
 // The task history lives outside the documented API, on the same origin the
 // ClickUp web app itself calls. See the header comment on get_task_activity.
 const CLICKUP_V1 = `${CLICKUP_ORIGIN}/v1`;
+const CLICKUP_V3 = `${CLICKUP_ORIGIN}/api/v3`; // chat
 
 // The single network path for native tools. GET is hardcoded, and callers only
 // supply a path, so nothing here can become a write.
@@ -336,7 +364,11 @@ async function clickupGet(path, base = CLICKUP_API) {
     const body = await res.text().catch(() => '');
     throw new Error(
       `ClickUp API ${res.status} ${res.statusText} on ${path}` +
-        (body ? `: ${body.slice(0, 200)}` : ''),
+        (body ? `: ${body.slice(0, 200)}` : '') +
+        (body.includes('OAUTH_027')
+          ? '. OAUTH_027 here usually means the id does not belong to this ' +
+            'workspace or is not the kind of id this tool takes, not a bad token.'
+          : ''),
     );
   }
   return res.json();
@@ -555,12 +587,17 @@ const NATIVE_HANDLERS = {
   get_list_statuses: getListStatuses,
   get_task_tree: getTaskTree,
   get_task_activity: getTaskActivity,
+  // The extras get the GET-only helper and nothing else.
+  ...makeExtraHandlers({
+    get: (path, { v3 = false } = {}) => clickupGet(path, v3 ? CLICKUP_V3 : CLICKUP_API),
+    teamId: process.env.CLICKUP_TEAM_ID,
+  }),
 };
 
 // ── JSON-RPC plumbing ──────────────────────────────────────────────────────
 
 const writeLine = (stream, msg) => stream.write(`${JSON.stringify(msg)}\n`);
-const toClient = (msg) => writeLine(process.stdout, msg);
+const toClient = (msg) => process.stdout.write(`${redact(JSON.stringify(msg))}\n`);
 const toChild = (msg) => writeLine(child.stdin, msg);
 
 // ids may be numbers or strings; keep the type in the key so 1 and "1" differ.
@@ -635,15 +672,24 @@ function handleFromClient(line) {
 
     // Every call is checked, including for tools the child would happily run:
     // a client can name a tool it was never offered in tools/list.
-    const refusal = readOnlyRefusal(name, args, ALLOWED_TOOLS);
+    const refusal = readOnlyRefusal(name, args, ALLOWED_TOOLS, ACTIVE_EXTRAS);
     if (refusal) {
       log(`refused ${name}${args?.action ? ` action=${args.action}` : ''}`);
       refuse(msg.id, refusal);
       return;
     }
 
+    // A doc id in a task argument gets a misleading 401 from ClickUp; name the
+    // right tool instead, for upstream's tools and ours alike.
+    const docId = findDocLikeTaskId(name, args);
+    if (docId) {
+      log(`${name}: refused doc-style task id ${docId}`);
+      refuse(msg.id, docIdRefusal(name, docId, { documentSupport: DOCUMENT_SUPPORT }));
+      return;
+    }
+
     // Native tools are answered here and never reach the child.
-    if (NATIVE_TOOL_NAMES.has(name)) {
+    if (NATIVE_TOOL_NAMES.has(name) || ACTIVE_EXTRAS.has(name)) {
       if (msg.id !== undefined && msg.id !== null) {
         runNativeTool(msg.id, name, args);
       }
@@ -681,7 +727,10 @@ function handleFromChild(line) {
       // Layer 3. The child should already be filtered, but a tool it offers
       // that the policy does not cover is dropped rather than trusted.
       msg.result.tools = decorateChildTools(msg.result.tools, ALLOWED_TOOLS);
-      msg.result.tools.push(...NATIVE_TOOLS);
+      msg.result.tools.push(
+        ...NATIVE_TOOLS,
+        ...EXTRA_TOOLS.filter((tool) => ACTIVE_EXTRAS.has(tool.name)),
+      );
     }
   } else if (key !== null && pendingInitialize.delete(key)) {
     if (msg.result?.serverInfo?.name) {

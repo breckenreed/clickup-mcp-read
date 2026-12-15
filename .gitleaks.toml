@@ -1,0 +1,8 @@
+# gitleaks: the default rules, plus the test canary that leak.test.mjs uses on
+# purpose (it must never be a real token, and is shaped so it cannot be one).
+[extend]
+useDefault = true
+
+[[allowlists]]
+description = "Deliberate fake token in the credential-leak tests"
+regexes = ['''pk_314159265_CANARYTOKENDONOTLEAK0123456789''']
