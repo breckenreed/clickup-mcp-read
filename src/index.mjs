@@ -437,6 +437,69 @@ async function getTaskTree(args) {
 // ClickUp names history entries by the field they touched. Anything not listed
 // is rendered under its raw name rather than dropped, so a field added upstream
 // still shows up.
+// The history endpoint pages backwards from `start`/`start_id`, the same way
+// the web app scrolls it. Ten pages is roughly a thousand events.
+async function fetchHistory(taskId, limit) {
+  const collected = [];
+  const seen = new Set();
+  let cursor = null;
+
+  for (let page = 0; page < 10; page++) {
+    if (page > 0) await spaceRequests();
+    const query = cursor
+      ? `?start=${encodeURIComponent(cursor.date)}&start_id=${encodeURIComponent(cursor.id)}`
+      : '';
+    const data = await clickupGet(
+      `/task/${encodeURIComponent(taskId)}/history${query}`,
+      CLICKUP_V1,
+    );
+    const entries = Array.isArray(data?.history) ? data.history : [];
+    let added = 0;
+    for (const entry of entries) {
+      const id = String(entry?.id ?? '');
+      if (id && seen.has(id)) continue;
+      if (id) seen.add(id);
+      collected.push(entry);
+      added++;
+    }
+    const last = entries[entries.length - 1];
+    if (!added || !last?.id || !last?.date) break;
+    if (collected.length >= limit * 3) break; // room to spare for filtering
+    cursor = { date: last.date, id: last.id };
+  }
+  return collected;
+}
+
+async function fetchComments(taskId, limit) {
+  const collected = [];
+  const seen = new Set();
+  let cursor = null;
+
+  for (let page = 0; page < 10; page++) {
+    if (page > 0) await spaceRequests();
+    const query = cursor
+      ? `?start=${encodeURIComponent(cursor.date)}&start_id=${encodeURIComponent(cursor.id)}`
+      : '';
+    const data = await clickupGet(
+      `/task/${encodeURIComponent(taskId)}/comment${query}`,
+    );
+    const comments = Array.isArray(data?.comments) ? data.comments : [];
+    let added = 0;
+    for (const comment of comments) {
+      const id = String(comment?.id ?? '');
+      if (id && seen.has(id)) continue;
+      if (id) seen.add(id);
+      collected.push(comment);
+      added++;
+    }
+    const last = comments[comments.length - 1];
+    if (!added || !last?.id || !last?.date) break;
+    if (collected.length >= limit * 3) break;
+    cursor = { date: last.date, id: last.id };
+  }
+  return collected;
+}
+
 async function getTaskActivity(args) {
   const taskId = String(args?.taskId || '').trim();
   if (!taskId) throw new Error('taskId is required');

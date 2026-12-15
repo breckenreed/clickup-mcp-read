@@ -11,9 +11,9 @@ const ENV = { CLICKUP_API_KEY: 'pk_fake', CLICKUP_TEAM_ID: '9012345678' };
 
 // Feeds the server a list of messages, collects what it writes back, and
 // resolves once it has answered every id it was given.
-function talk(messages, { env = {}, expected = messages.length } = {}) {
+function talk(messages, { env = {}, expected = messages.length, preload } = {}) {
   return new Promise((resolve, reject) => {
-    const child = spawn(process.execPath, [SERVER], {
+    const child = spawn(process.execPath, [...(preload ? ['--import', preload] : []), SERVER], {
       env: { PATH: process.env.PATH, HOME: process.env.HOME, ...ENV, ...env },
       stdio: ['pipe', 'pipe', 'pipe'],
     });
@@ -354,4 +354,17 @@ test('a doc id passed as a task id is refused before any request', async () => {
   }
   const on = await talk(calls.slice(0, 1), { env: { DOCUMENT_SUPPORT: 'true' } });
   assert.match(on.replies[0].result.content[0].text, /manage_document_page/);
+});
+
+test('get_task_activity returns both the history and the comments', async () => {
+  // It once called helpers that did not exist, and its own fallback hid that
+  // behind "events unavailable", so assert on the content, not on isError.
+  const { replies } = await talk([call(1, 'get_task_activity', { taskId: 'abc123' })], {
+    preload: new URL('./fixtures/fetch-activity.mjs', import.meta.url).href,
+  });
+  const text = replies[0].result.content[0].text;
+  assert.match(text, /2 event\(s\)/);
+  assert.match(text, /alex {2}— {2}Status: to do → in progress/);
+  assert.match(text, /jamie {2}— {2}Looks good/);
+  assert.doesNotMatch(text, /unavailable|not defined/);
 });
