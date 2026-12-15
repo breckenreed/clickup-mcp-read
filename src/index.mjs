@@ -10,14 +10,18 @@
  *      ClickUp — see the read-only policy below;
  *   2. adds `get_task_tree`, implemented here, which reads a task and ALL of
  *      its nested subtasks at every depth in one call;
- *   3. adds `get_task_activity`, which reads the full activity log of a task —
- *      every system event (status changes, due-date moves, assignees, tags,
- *      priority, custom fields, moves, attachments, ...) merged with the
- *      comments, in one chronological view;
+ *   3. adds `get_task_activity`, the comments on a task merged with its system
+ *      events (status changes, due-date moves, assignees, ...) in one
+ *      chronological view. ClickUp currently refuses the events to personal
+ *      tokens, which leaves the comments;
  *   4. adds `get_task`, one task as a compact card with its full markdown
  *      description, and `get_list_statuses`, the statuses a list allows;
- *   5. rewrites the `search_tasks` description, whose "Works 3 ways" phrasing
- *      reliably walks smaller models into a dead end (see below).
+ *   5. adds the smaller reads in extra.mjs: custom fields, comment replies,
+ *      list comments, time in status, the current user and, opt-in, chat;
+ *   6. rewrites the `search_tasks` description, whose "Works 3 ways" phrasing
+ *      reliably walks smaller models into a dead end (see below), and refuses
+ *      a doc id handed to a task tool before ClickUp answers it with a
+ *      misleading 401.
  *
  * Why a separate server rather than a flag
  * ----------------------------------------
@@ -82,10 +86,14 @@
  * this deadline", "when did it go to in progress", "who added that tag" are
  * unanswerable — the events that carry those answers live in ClickUp's task
  * history, which the documented v2 API does not expose at all. ClickUp's own
- * web app reads them from `GET /v1/task/{id}/history`, which a personal token
- * can call, so this tool pages that endpoint, merges the result with the
- * comments, and renders one chronological log. The endpoint is undocumented, so
- * a failure there is not fatal: the tool degrades to comments plus a note.
+ * web app reads them from `GET /v1/task/{id}/history`, and a personal token
+ * used to be able to call it, so this tool pages that endpoint, merges the
+ * result with the comments, and renders one chronological log.
+ *
+ * As of December 2026 ClickUp answers a personal token there with 400 JWT_008
+ * "Auth header missing". A failure is not fatal: the tool returns the comments
+ * and says the events are missing. The request is still made, so the events
+ * come back by themselves if ClickUp ever allows them again.
  *
  * A read-only server is not a substitute for a read-only token. ClickUp issues
  * one personal token with full account rights, so anything else holding that
@@ -127,15 +135,18 @@ import {
 } from './format.mjs';
 import {
   decorateChildTools,
+  docIdRefusal,
+  findDocLikeTaskId,
   NATIVE_TOOLS,
   NATIVE_TOOL_NAMES,
   normaliseArgs,
   readOnlyRefusal,
   resolveAllowedTools,
 } from './tools.mjs';
+import { EXTRA_TOOLS, makeExtraHandlers, resolveExtraTools } from './extra.mjs';
 
 const require = createRequire(import.meta.url);
-const VERSION = '1.1.0';
+const VERSION = '1.2.0';
 
 if (process.argv.includes('--help') || process.argv.includes('-h')) {
   process.stderr.write(
@@ -150,7 +161,8 @@ if (process.argv.includes('--help') || process.argv.includes('-h')) {
       '                    read-only set, never add a write tool back\n' +
       '  DISABLED_TOOLS    comma-separated blocklist\n' +
       '  REQUEST_SPACING   ms between ClickUp API calls (default 100)\n' +
-      '  DOCUMENT_SUPPORT  "true" to expose the read-only document tools\n\n' +
+      '  DOCUMENT_SUPPORT  "true" to expose the read-only document tools\n' +
+      '  CHAT_SUPPORT      "true" to expose read_chat (includes direct messages)\n\n' +
       'See https://github.com/breckenreed/clickup-mcp-read\n',
   );
   process.exit(0);
@@ -161,7 +173,20 @@ if (process.argv.includes('--version') || process.argv.includes('-v')) {
   process.exit(0);
 }
 
-const log = (...parts) => console.error('[clickup-mcp-read]', ...parts);
+// Last line of defence for the token: everything this process writes — tool
+// results, relayed child output, logs — passes through redact(). ClickUp error
+// bodies are quoted into messages, and nothing guarantees an API (or upstream)
+// never echoes the Authorization header back.
+const SECRET = String(process.env.CLICKUP_API_KEY || '').trim();
+const TOKEN_SHAPE = /pk_[A-Za-z0-9_]{16,}/g;
+function redact(text) {
+  let out = String(text);
+  if (SECRET.length >= 8) out = out.split(SECRET).join('[redacted]');
+  return out.replace(TOKEN_SHAPE, 'pk_[redacted]');
+}
+
+const log = (...parts) =>
+  console.error(redact(['[clickup-mcp-read]', ...parts].join(' ')));
 
 // ── Configuration ──────────────────────────────────────────────────────────
 
@@ -184,6 +209,8 @@ if (ignored.length) {
   );
 }
 const allowedTools = [...ALLOWED_TOOLS.keys()];
+const ACTIVE_EXTRAS = resolveExtraTools(process.env);
+const DOCUMENT_SUPPORT = ALLOWED_TOOLS.has('manage_document_page');
 
 const missing = ['CLICKUP_API_KEY', 'CLICKUP_TEAM_ID'].filter(
   (key) => !String(process.env[key] || '').trim(),
@@ -298,8 +325,12 @@ childEnv.ENABLE_SSE = 'false';
 childEnv.ENABLE_STDIO = 'true';
 
 const child = spawn(process.execPath, [childEntry], {
-  stdio: ['pipe', 'pipe', 'inherit'], // child stderr flows to ours, for host logs
+  stdio: ['pipe', 'pipe', 'pipe'], // child stderr is relayed, redacted, below
   env: childEnv,
+});
+
+createInterface({ input: child.stderr, crlfDelay: Infinity }).on('line', (line) => {
+  process.stderr.write(`${redact(line)}\n`);
 });
 
 child.on('error', (err) => {
@@ -314,6 +345,7 @@ const CLICKUP_API = `${CLICKUP_ORIGIN}/api/v2`;
 // The task history lives outside the documented API, on the same origin the
 // ClickUp web app itself calls. See the header comment on get_task_activity.
 const CLICKUP_V1 = `${CLICKUP_ORIGIN}/v1`;
+const CLICKUP_V3 = `${CLICKUP_ORIGIN}/api/v3`; // chat
 
 // The single network path for native tools. GET is hardcoded, and callers only
 // supply a path, so nothing here can become a write.
@@ -336,7 +368,11 @@ async function clickupGet(path, base = CLICKUP_API) {
     const body = await res.text().catch(() => '');
     throw new Error(
       `ClickUp API ${res.status} ${res.statusText} on ${path}` +
-        (body ? `: ${body.slice(0, 200)}` : ''),
+        (body ? `: ${body.slice(0, 200)}` : '') +
+        (body.includes('OAUTH_027')
+          ? '. OAUTH_027 here usually means the id does not belong to this ' +
+            'workspace or is not the kind of id this tool takes, not a bad token.'
+          : ''),
     );
   }
   return res.json();
@@ -405,6 +441,69 @@ async function getTaskTree(args) {
 // ClickUp names history entries by the field they touched. Anything not listed
 // is rendered under its raw name rather than dropped, so a field added upstream
 // still shows up.
+// The history endpoint pages backwards from `start`/`start_id`, the same way
+// the web app scrolls it. Ten pages is roughly a thousand events.
+async function fetchHistory(taskId, limit) {
+  const collected = [];
+  const seen = new Set();
+  let cursor = null;
+
+  for (let page = 0; page < 10; page++) {
+    if (page > 0) await spaceRequests();
+    const query = cursor
+      ? `?start=${encodeURIComponent(cursor.date)}&start_id=${encodeURIComponent(cursor.id)}`
+      : '';
+    const data = await clickupGet(
+      `/task/${encodeURIComponent(taskId)}/history${query}`,
+      CLICKUP_V1,
+    );
+    const entries = Array.isArray(data?.history) ? data.history : [];
+    let added = 0;
+    for (const entry of entries) {
+      const id = String(entry?.id ?? '');
+      if (id && seen.has(id)) continue;
+      if (id) seen.add(id);
+      collected.push(entry);
+      added++;
+    }
+    const last = entries[entries.length - 1];
+    if (!added || !last?.id || !last?.date) break;
+    if (collected.length >= limit * 3) break; // room to spare for filtering
+    cursor = { date: last.date, id: last.id };
+  }
+  return collected;
+}
+
+async function fetchComments(taskId, limit) {
+  const collected = [];
+  const seen = new Set();
+  let cursor = null;
+
+  for (let page = 0; page < 10; page++) {
+    if (page > 0) await spaceRequests();
+    const query = cursor
+      ? `?start=${encodeURIComponent(cursor.date)}&start_id=${encodeURIComponent(cursor.id)}`
+      : '';
+    const data = await clickupGet(
+      `/task/${encodeURIComponent(taskId)}/comment${query}`,
+    );
+    const comments = Array.isArray(data?.comments) ? data.comments : [];
+    let added = 0;
+    for (const comment of comments) {
+      const id = String(comment?.id ?? '');
+      if (id && seen.has(id)) continue;
+      if (id) seen.add(id);
+      collected.push(comment);
+      added++;
+    }
+    const last = comments[comments.length - 1];
+    if (!added || !last?.id || !last?.date) break;
+    if (collected.length >= limit * 3) break;
+    cursor = { date: last.date, id: last.id };
+  }
+  return collected;
+}
+
 async function getTaskActivity(args) {
   const taskId = String(args?.taskId || '').trim();
   if (!taskId) throw new Error('taskId is required');
@@ -436,8 +535,9 @@ async function getTaskActivity(args) {
   } catch (err) {
     historyNote =
       `System events unavailable (${err.message}). ` +
-      'ClickUp\'s history endpoint is undocumented and can be blocked for ' +
-      'some tokens or plans; comments below are unaffected.';
+      'ClickUp does not release them to this token, so do not retry: status, ' +
+      'deadline and assignee changes are visible only in the ClickUp app. ' +
+      'Comments are unaffected.';
     log(`task history failed for ${realId}: ${err.message}`);
   }
 
@@ -555,12 +655,17 @@ const NATIVE_HANDLERS = {
   get_list_statuses: getListStatuses,
   get_task_tree: getTaskTree,
   get_task_activity: getTaskActivity,
+  // The extras get the GET-only helper and nothing else.
+  ...makeExtraHandlers({
+    get: (path, { v3 = false } = {}) => clickupGet(path, v3 ? CLICKUP_V3 : CLICKUP_API),
+    teamId: process.env.CLICKUP_TEAM_ID,
+  }),
 };
 
 // ── JSON-RPC plumbing ──────────────────────────────────────────────────────
 
 const writeLine = (stream, msg) => stream.write(`${JSON.stringify(msg)}\n`);
-const toClient = (msg) => writeLine(process.stdout, msg);
+const toClient = (msg) => process.stdout.write(`${redact(JSON.stringify(msg))}\n`);
 const toChild = (msg) => writeLine(child.stdin, msg);
 
 // ids may be numbers or strings; keep the type in the key so 1 and "1" differ.
@@ -635,15 +740,24 @@ function handleFromClient(line) {
 
     // Every call is checked, including for tools the child would happily run:
     // a client can name a tool it was never offered in tools/list.
-    const refusal = readOnlyRefusal(name, args, ALLOWED_TOOLS);
+    const refusal = readOnlyRefusal(name, args, ALLOWED_TOOLS, ACTIVE_EXTRAS);
     if (refusal) {
       log(`refused ${name}${args?.action ? ` action=${args.action}` : ''}`);
       refuse(msg.id, refusal);
       return;
     }
 
+    // A doc id in a task argument gets a misleading 401 from ClickUp; name the
+    // right tool instead, for upstream's tools and ours alike.
+    const docId = findDocLikeTaskId(name, args);
+    if (docId) {
+      log(`${name}: refused doc-style task id ${docId}`);
+      refuse(msg.id, docIdRefusal(name, docId, { documentSupport: DOCUMENT_SUPPORT }));
+      return;
+    }
+
     // Native tools are answered here and never reach the child.
-    if (NATIVE_TOOL_NAMES.has(name)) {
+    if (NATIVE_TOOL_NAMES.has(name) || ACTIVE_EXTRAS.has(name)) {
       if (msg.id !== undefined && msg.id !== null) {
         runNativeTool(msg.id, name, args);
       }
@@ -681,7 +795,10 @@ function handleFromChild(line) {
       // Layer 3. The child should already be filtered, but a tool it offers
       // that the policy does not cover is dropped rather than trusted.
       msg.result.tools = decorateChildTools(msg.result.tools, ALLOWED_TOOLS);
-      msg.result.tools.push(...NATIVE_TOOLS);
+      msg.result.tools.push(
+        ...NATIVE_TOOLS,
+        ...EXTRA_TOOLS.filter((tool) => ACTIVE_EXTRAS.has(tool.name)),
+      );
     }
   } else if (key !== null && pendingInitialize.delete(key)) {
     if (msg.result?.serverInfo?.name) {

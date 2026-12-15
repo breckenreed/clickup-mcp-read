@@ -11,9 +11,9 @@ const ENV = { CLICKUP_API_KEY: 'pk_fake', CLICKUP_TEAM_ID: '9012345678' };
 
 // Feeds the server a list of messages, collects what it writes back, and
 // resolves once it has answered every id it was given.
-function talk(messages, { env = {}, expected = messages.length } = {}) {
+function talk(messages, { env = {}, expected = messages.length, preload } = {}) {
   return new Promise((resolve, reject) => {
-    const child = spawn(process.execPath, [SERVER], {
+    const child = spawn(process.execPath, [...(preload ? ['--import', preload] : []), SERVER], {
       env: { PATH: process.env.PATH, HOME: process.env.HOME, ...ENV, ...env },
       stdio: ['pipe', 'pipe', 'pipe'],
     });
@@ -89,7 +89,7 @@ test('tools/list returns the read-only set, native tools included', async () => 
   const { replies } = await shared();
   const names = replies.find((r) => r.id === 2).result.tools.map((t) => t.name);
 
-  assert.equal(names.length, 11);
+  assert.equal(names.length, 16);
   for (const expected of [
     'get_task',
     'get_list_statuses',
@@ -102,6 +102,11 @@ test('tools/list returns the read-only set, native tools included', async () => 
     'find_members',
     'operate_tags',
     'task_time_tracking',
+    'get_custom_fields',
+    'get_comment_replies',
+    'get_list_comments',
+    'get_time_in_status',
+    'get_current_user',
   ]) {
     assert.ok(names.includes(expected), `${expected} is exposed`);
   }
@@ -169,7 +174,11 @@ test('search_tasks carries the rewritten description', async () => {
   const comments = tools.find((t) => t.name === 'task_comments');
 
   assert.match(search.description, /Pick ONE of three modes/);
-  assert.match(comments.description, /call get_task_activity/);
+  // ClickUp refuses task history to personal tokens, so neither description
+  // may promise it.
+  const activity = tools.find((t) => t.name === 'get_task_activity');
+  assert.match(comments.description, /comments ONLY/);
+  assert.match(activity.description, /REFUSES system events/);
 });
 
 test('a write tool named directly is refused, not forwarded', async () => {
@@ -298,4 +307,68 @@ test('--version prints the version and exits', async () => {
 
 after(() => {
   handshake = null;
+});
+
+test('chat, which can read direct messages, is off until asked for', async () => {
+  const { replies } = await shared();
+  const names = replies.find((r) => r.id === 2).result.tools.map((t) => t.name);
+  assert.equal(names.includes('read_chat'), false);
+
+  const off = await talk([call(1, 'read_chat', { action: 'channels' })], { expected: 1 });
+  assert.equal(off.replies[0].result.isError, true);
+  assert.match(off.replies[0].result.content[0].text, /CHAT_SUPPORT=true/);
+
+  const on = await talk(
+    [initialize, listTools, call(3, 'read_chat', { action: 'send', channelId: 'c', text: 'x' })],
+    { env: { CHAT_SUPPORT: 'true' } },
+  );
+  const tools = on.replies.find((r) => r.id === 2).result.tools.map((t) => t.name);
+  assert.ok(tools.includes('read_chat'));
+  const send = on.replies.find((r) => r.id === 3).result;
+  assert.equal(send.isError, true);
+  assert.match(send.content[0].text, /READ-ONLY/);
+});
+
+test('the writing tools of clickup-mcp-full are refused here', async () => {
+  const writes = ['task_relations', 'custom_fields', 'comment_threads', 'bulk_tasks', 'chat'];
+  const { replies } = await talk(writes.map((name, i) => call(i + 1, name, { action: 'create' })));
+  assert.equal(replies.length, writes.length);
+  for (const reply of replies) {
+    assert.equal(reply.result.isError, true);
+    assert.match(reply.result.content[0].text, /READ-ONLY/);
+  }
+});
+
+test('a doc id passed as a task id is refused before any request', async () => {
+  // Sent on, it comes back as 401 "Team not authorized", which reads like a
+  // bad token.
+  const calls = [
+    call(1, 'get_task', { taskId: '2kxuzqnn-872' }),
+    call(2, 'get_task_tree', { id: '2kxuzqnn-872' }),
+    call(3, 'search_tasks', { taskId: '2kxuzqnn-872' }),
+    call(4, 'task_comments', { action: 'get', taskId: '2kxuzqnn-872' }),
+    call(5, 'get_time_in_status', { taskIds: ['86capt3b', '2kxuzqnn-872'] }),
+  ];
+  const off = await talk(calls);
+  assert.equal(off.replies.length, calls.length);
+  for (const { result } of off.replies) {
+    assert.equal(result.isError, true);
+    assert.match(result.content[0].text, /not a task id/);
+    assert.match(result.content[0].text, /DOCUMENT_SUPPORT=true/);
+  }
+  const on = await talk(calls.slice(0, 1), { env: { DOCUMENT_SUPPORT: 'true' } });
+  assert.match(on.replies[0].result.content[0].text, /manage_document_page/);
+});
+
+test('get_task_activity returns both the history and the comments', async () => {
+  // It once called helpers that did not exist, and its own fallback hid that
+  // behind "events unavailable", so assert on the content, not on isError.
+  const { replies } = await talk([call(1, 'get_task_activity', { taskId: 'abc123' })], {
+    preload: new URL('./fixtures/fetch-activity.mjs', import.meta.url).href,
+  });
+  const text = replies[0].result.content[0].text;
+  assert.match(text, /2 event\(s\)/);
+  assert.match(text, /alex {2}— {2}Status: to do → in progress/);
+  assert.match(text, /jamie {2}— {2}Looks good/);
+  assert.doesNotMatch(text, /unavailable|not defined/);
 });

@@ -1,8 +1,8 @@
 # clickup-mcp-read
 
 A **strictly read-only** ClickUp MCP server. It answers questions about a
-workspace — including a whole nested subtask tree, a task's whole activity
-history, or one task in full, in **one call** — and it cannot change anything.
+workspace — including a whole nested subtask tree, or one task in full, in
+**one call** — and it cannot change anything.
 
 [![M8ven Trust Score](https://m8ven.ai/badge/mcp/breckenreed-clickup-mcp-read-ynm8b8)](https://m8ven.ai/mcp/breckenreed-clickup-mcp-read-ynm8b8)
 
@@ -45,9 +45,10 @@ Three layers hold the line, so no single mistake opens a write:
    parameters that exist only to carry a write. An agent is never shown an
    affordance it would then be denied.
 
-The two tools implemented in this server reach ClickUp through a single helper
+The tools implemented in this server reach ClickUp through a single helper
 that hardcodes `GET` and takes a path, not a method, so they cannot become
-writes either.
+writes either. CI calls every one of them and fails if anything but a `GET`
+goes out.
 
 > **This is not a substitute for a read-only token.** ClickUp issues one
 > personal token with the full rights of the user who created it; anything else
@@ -73,9 +74,9 @@ Task tree for 86capt3b: 23 task(s) including the root.
 Statuses: in progress: 3, open: 14, complete: 6
 List: Q3 Delivery
 
-86capt3b  [in progress]  Migrate billing service  <ivan>
-  86captk1  [complete]  Audit current schema  <olena>
-  86captk2  [in progress]  Write migration scripts  <ivan>
+86capt3b  [in progress]  Migrate billing service  <alex>
+  86captk1  [complete]  Audit current schema  <jamie>
+  86captk2  [in progress]  Write migration scripts  <alex>
     86captm7  [open]  Handle partial refunds
     86captm8  [open]  Backfill historical rows
   86captk3  [open]  Cutover plan
@@ -87,6 +88,10 @@ Upstream's `task_comments` reads comments and nothing else, so "who moved this
 deadline", "when did it go to in progress", "who added that tag" are simply
 unanswerable — those events live in ClickUp's **task history**, which the
 documented v2 API does not expose at any endpoint.
+
+> **ClickUp currently refuses these events to personal tokens** (seen December
+> 2026), so today this tool returns the comments only and says so. The rest of
+> this section describes what it does when the events are available.
 
 `get_task_activity` reads the history the ClickUp web app itself reads
 (`GET /v1/task/{id}/history`), merges it with the comments, de-duplicates the
@@ -100,13 +105,13 @@ Activity for 86capt3b (DEV-12): Migrate billing service
 7 event(s).
 Kinds: Comment: 2, Due date: 1, Tags: 1, Assignee added: 1, Status: 1, Custom field: 1
 
-2026-03-06 12:00  ivan  —  Cutover moved to next week.
-2026-03-05 09:00  ivan  —  Due date: 2026-03-10 12:00 → 2026-03-24 12:00
-2026-03-04 15:30  olena  —  Tags: blocked, billing
-2026-03-04 11:05  olena  —  Assignee added: ivan
-2026-03-03 08:00  ivan  —  Status: to do → in progress
-2026-03-02 17:45  olena  —  Schema audit done, moving on.
-2026-03-01 10:00  ivan  —  Custom field "Sprint": S-14
+2026-03-06 12:00  alex  —  Cutover moved to next week.
+2026-03-05 09:00  alex  —  Due date: 2026-03-10 12:00 → 2026-03-24 12:00
+2026-03-04 15:30  jamie  —  Tags: blocked, billing
+2026-03-04 11:05  jamie  —  Assignee added: alex
+2026-03-03 08:00  alex  —  Status: to do → in progress
+2026-03-02 17:45  jamie  —  Schema audit done, moving on.
+2026-03-01 10:00  alex  —  Custom field "Sprint": S-14
 ```
 
 Narrow it with `fields` (raw ClickUp field names: `status`, `due_date`,
@@ -132,8 +137,8 @@ URL: https://app.clickup.com/t/86capt3b
 Status: in progress   Priority: high
 List: Q3 Delivery (900100)   Folder: Platform
 Subtasks: 3 direct (get_task_tree for all levels)
-Assignees: ivan
-Created: 2026-03-01 10:00 by olena   Updated: 2026-03-06 12:00
+Assignees: alex
+Created: 2026-03-01 10:00 by jamie   Updated: 2026-03-06 12:00
 Start: 2026-03-02 09:00   Due: 2026-03-24 12:00
 Time estimate: 4h   Time tracked: 1h 30m
 Tags: billing
@@ -227,9 +232,12 @@ is asserted by the tests in `test/`. See [SECURITY.md](SECURITY.md).
 - **One origin.** Every request the native tools make is built as a `URL` and
   checked against `https://api.clickup.com` before the `Authorization` header
   is attached. A request to any other origin throws instead of being sent.
-- **Read-only native path.** All four native tools share a
+- **Read-only native path.** All native tools share a
   single helper with the method hardcoded to `GET`; callers pass a path, never
   a method or a host.
+- **Redacted output.** Tool results, relayed upstream output and logs all pass
+  through one function that strips the token, so an API error that echoes it
+  back does not reach the agent.
 - **A trimmed child environment.** The upstream server runs as a child process
   and receives only the variables it reads (`CLICKUP_*`, `REQUEST_SPACING`,
   `LOG_LEVEL`, `DOCUMENT_*`) plus what Node needs to start — not your editor's
@@ -249,14 +257,14 @@ is asserted by the tests in `test/`. See [SECURITY.md](SECURITY.md).
 
 ## Tools
 
-Every tool here is read-only. Eleven are exposed by default.
+Every tool here is read-only. Sixteen are exposed by default.
 
 | Tool | What it does |
 |---|---|
 | `get_task` | One task in full: description, fields, checklists, list statuses |
 | `get_list_statuses` | Every status a list allows, in board order |
 | `get_task_tree` | Task plus all nested subtasks, any depth, one call |
-| `get_task_activity` | Full history of a task: system events plus comments |
+| `get_task_activity` | Comments on a task as one log, plus system events when ClickUp releases them (currently it does not) |
 | `get_workspace_hierarchy` | Spaces, folders, lists as a tree |
 | `search_tasks` | One task by id, one list, or workspace-wide filters |
 | `get_container` | Details of a single list or folder |
@@ -264,9 +272,18 @@ Every tool here is read-only. Eleven are exposed by default.
 | `task_comments` | Read comments (`get` only) |
 | `task_time_tracking` | Read time entries (`get_entries`, `get_current`) |
 | `operate_tags` | List the tags in a space (`list` only, space scope) |
+| `get_custom_fields` | Fields a list offers, with types and drop-down options |
+| `get_comment_replies` | Threaded replies under one comment |
+| `get_list_comments` | Comments posted on a list itself |
+| `get_time_in_status` | Time spent in each status, one task or up to 100 (not on the Free plan) |
+| `get_current_user` | Who the token is, their timezone and current time |
 
 With `DOCUMENT_SUPPORT=true`, two more appear: `list_documents`, and
 `manage_document_page` narrowed to its `get` and `list` actions.
+
+With `CHAT_SUPPORT=true`, `read_chat` appears: channels, messages and replies.
+It is off by default because it shows the agent every conversation the token's
+owner can see, direct messages included.
 
 Upstream's `manage_task`, `manage_container`, `attach_file_to_task` and
 `manage_document` are **not present and cannot be enabled**.
@@ -275,10 +292,11 @@ Upstream's `manage_task`, `manage_container`, `attach_file_to_task` and
 
 | Variable | Default | Effect |
 |---|---|---|
-| `ENABLED_TOOLS` | the tools above | Comma-separated allowlist. May only **narrow** the read-only set; write tools listed here are ignored with a warning on stderr. The four native tools (`get_task`, `get_list_statuses`, `get_task_tree`, `get_task_activity`) are implemented here, so they are always available. |
+| `ENABLED_TOOLS` | the tools above | Comma-separated allowlist. May only **narrow** the read-only set; write tools listed here are ignored with a warning on stderr. `get_task`, `get_list_statuses`, `get_task_tree` and `get_task_activity` are always available; the other native tools follow this list. |
 | `DISABLED_TOOLS` | unset | Comma-separated blocklist. Only ever subtracts. |
 | `REQUEST_SPACING` | `100` | Milliseconds between ClickUp API calls. See below. |
 | `DOCUMENT_SUPPORT` | `false` | `true` exposes the two read-only document tools. |
+| `CHAT_SUPPORT` | `false` | `true` exposes `read_chat`, direct messages included. Naming it in `ENABLED_TOOLS` does the same. |
 | `CLICKUP_MCP_ENTRY` | unset | Path to the wrapped server, for unusual install layouts. It may only point inside the installed `@twofeetup/clickup-mcp`. |
 
 **Raise `REQUEST_SPACING` on a shared workspace.** The default allows about ten
@@ -293,6 +311,11 @@ same token. `700` keeps you under a 100 per minute ceiling.
 as a normal tool result with `isError` and a sentence saying the server is
 read-only and the write is not possible here. Agents read that and move on;
 a JSON-RPC error tends to get retried.
+
+**Doc ids are not task ids.** A doc, page or chat id looks like
+`2kxuzqnn-872`. ClickUp answers a task request for one with 401 "Team not
+authorized", which reads like a bad token. A task tool given such an id is
+refused before any request, with a pointer to the document tools.
 
 **Subtasks in another list.** The tree is built by walking the list that
 contains the root task. If your workspace places subtasks in a different list
@@ -309,17 +332,17 @@ boolean, a number and an array are expected. Smaller models get these wrong
 constantly, and the failures were silent rather than loud: an unread `taskId`
 surfaced as "taskId is required", and `include_comments: "false"` is a non-empty
 string, so it read as true. The alias used is logged to stderr. This leniency
-covers those two tools only — the read-only policy gate is not folded or
+covers the native tools only — the read-only policy gate is not folded or
 coerced, so a mis-spelled `action` on a proxied tool is still refused rather
 than guessed at.
 
-**The activity endpoint is undocumented.** `GET /v1/task/{id}/history` is what
-the ClickUp web app calls, not part of the published v2 API: a personal token
-can read it today, but ClickUp does not promise that, and some plans or tokens
-get a 403. That failure is not fatal — `get_task_activity` then returns the
-comments plus a line saying the system events were unavailable, so the tool
-never simply breaks. It pages up to ten pages of history and ten of comments,
-spaced by `REQUEST_SPACING`.
+**System events are currently unavailable.** `GET /v1/task/{id}/history` is what
+the ClickUp web app calls, not part of the published API. As of December 2026
+it answers a personal token with 400 `JWT_008`. That is not fatal:
+`get_task_activity` returns the comments plus a line saying the events are
+missing. It still tries the endpoint on every call, so the events return by
+themselves if ClickUp allows them again. It pages up to ten pages of history and
+ten of comments, spaced by `REQUEST_SPACING`.
 
 **`search_tasks` descriptions.** The upstream description ("Works 3 ways")
 leads smaller models to put a plain id like `86capt3b` into `customTaskId`,
@@ -334,7 +357,7 @@ servers with `HOME` pointing at a bind mount, `npx` rebuilds its package cache
 across that mount on every connect, which can take minutes and time out. Install
 globally inside the image instead and point `command:` at the binary.
 
-**Every tool is annotated read-only.** All eleven declare `readOnlyHint: true`,
+**Every tool is annotated read-only.** They all declare `readOnlyHint: true`,
 `destructiveHint: false`, `idempotentHint: true` and `openWorldHint: true`, so a
 host can decide what to warn about before it calls anything, and directories
 that require the four hints (OpenAI's among them) accept the set. On this
@@ -357,7 +380,9 @@ plain functions — every write tool and every write action, checked by name.
 `test/server.test.mjs` spawns the server the way a host does and drives it over
 stdio: the handshake, the tool list, the pruned schemas, the refusals, the
 guard on the entry override, and the fact that `ENABLED_TOOLS` cannot put a
-write tool back. None of them touch the network or need a ClickUp workspace.
+write tool back. `test/extra.test.mjs` covers the smaller reads, and
+`test/leak.test.mjs` that the token never reaches the output. None of them touch
+the network or need a ClickUp workspace.
 
 ## Troubleshooting
 
@@ -370,7 +395,8 @@ CLICKUP_API_KEY=pk_... CLICKUP_TEAM_ID=... npx -y github:breckenreed/clickup-mcp
 `Missing required environment` means the variables did not reach the process:
 most clients require them in the server's own `env` block, not your shell.
 
-A 401 from any tool means the token is wrong or was revoked. A 429 means you
+A 401 from any tool means the token is wrong or was revoked, unless it carries
+`OAUTH_027`, which means the id belongs to another workspace or is not a task. A 429 means you
 are hitting the rate limit, so raise `REQUEST_SPACING`.
 
 ## License

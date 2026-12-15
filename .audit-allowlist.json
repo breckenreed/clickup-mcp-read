@@ -1,0 +1,8 @@
+[
+  {
+    "id": "GHSA-mrhx-c7xc-m3w5",
+    "package": "zod",
+    "reason": "Fixed only in zod 4.6.6; @twofeetup/clickup-mcp requires zod ^3. Memory exhaustion needs an oversized input, and this server's input comes only from the local MCP host over stdio. Drop this entry once upstream moves to zod 4.",
+    "expires": "2027-03-11"
+  }
+]

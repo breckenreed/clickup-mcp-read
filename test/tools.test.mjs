@@ -9,6 +9,8 @@ import {
   coerceArg,
   decorateChildTools,
   DESCRIPTION_OVERRIDES,
+  DOC_LIKE_ID,
+  findDocLikeTaskId,
   NATIVE_TOOLS,
   normaliseArgs,
   readOnlyRefusal,
@@ -283,4 +285,22 @@ test('get_container points to get_list_statuses, keeping upstream text', () => {
 
   assert.ok(tool.description.startsWith('Upstream text.'));
   assert.match(tool.description, /get_list_statuses/);
+});
+
+test('doc, page and chat ids are told apart from task ids', () => {
+  for (const id of ['2kxuzqnn-872', '2kxuzqnn-1092', 'a1b2c3d4-7']) {
+    assert.ok(DOC_LIKE_ID.test(id), `${id} is doc-like`);
+  }
+  for (const id of ['86capt3b', '1an1y1npam8', 'DEV-123', 'dev-12', '901220215330']) {
+    assert.ok(!DOC_LIKE_ID.test(id), `${id} is a task or list id`);
+  }
+  const doc = '2kxuzqnn-872';
+  assert.equal(findDocLikeTaskId('get_task', { task_id: doc }), doc);
+  assert.equal(findDocLikeTaskId('get_task', { id: doc }), doc);
+  assert.equal(findDocLikeTaskId('search_tasks', { customTaskId: doc }), doc);
+  assert.equal(findDocLikeTaskId('get_time_in_status', { taskIds: `86capt3b, ${doc}` }), doc);
+  assert.equal(findDocLikeTaskId('get_task', { taskId: '86capt3b' }), null);
+  // arguments that legitimately carry this id shape
+  assert.equal(findDocLikeTaskId('manage_document_page', { documentId: doc }), null);
+  assert.equal(findDocLikeTaskId('read_chat', { channelId: doc }), null);
 });

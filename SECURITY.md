@@ -27,8 +27,7 @@ else holding that token can change the workspace.
   as `URL` objects and the origin is compared to that constant *before* the
   `Authorization` header is attached; anything else throws
   (`src/index.mjs`, `clickupGet`).
-- The native tools (`get_task`, `get_list_statuses`, `get_task_tree`,
-  `get_task_activity`) issue `GET` only. The
+- The native tools, those in `src/extra.mjs` included, issue `GET` only. The
   method is hardcoded in the one helper they share, which takes a path rather
   than a method or a host.
 - The child process (`@twofeetup/clickup-mcp`) is resolved from this package's
@@ -39,8 +38,13 @@ else holding that token can change the workspace.
   `REQUEST_SPACING`, `LOG_LEVEL`, `DOCUMENT_*`, and the platform variables Node
   needs — not the full environment of the editor that launched the server.
   `NODE_OPTIONS` is excluded on purpose.
-- The token is never written to stdout, stderr, or a tool result. Errors log a
-  status code and path.
+- Everything this server writes to stdout or stderr passes through `redact()`
+  in `src/index.mjs`, which strips the token and anything shaped like one.
+  ClickUp error bodies are quoted to the caller, so this holds even if the API
+  echoes the token back.
+- Outside that: the wrapped server keeps its own diagnostic file,
+  `clickup-mcp/server.log` in the system temp directory. It stays on the
+  machine, and this server does not filter it.
 
 ## Network and transport
 
@@ -72,6 +76,9 @@ Upstream's `attach_file_to_task` is not present at all. Beyond being a write, it
 uploads a local file into ClickUp, which turns any prompt injection an agent
 reads into a data-egress path.
 
+`read_chat` is off unless `CHAT_SUPPORT=true` or `ENABLED_TOOLS` names it,
+because it can read the token owner's direct messages.
+
 An agent reading task descriptions and comments is reading untrusted text. This
 server bounds what that text can make the agent *do to ClickUp*; it does not
 bound what the agent does with the text elsewhere.
@@ -85,6 +92,25 @@ survive, and `ENABLED_TOOLS` unable to widen the set. `test/server.test.mjs`
 spawns the server as a host would and asserts the same refusals over the real
 stdio protocol, plus the guard on the entry override, the rejection of JSON-RPC
 batches, and that missing credentials stop the process.
+
+## What CI checks
+
+`.github/workflows/security.yml` runs on every pull request, on pushes to
+main, and weekly:
+
+- **Secret scan.** gitleaks (pinned release, checksum-verified) over every
+  commit on every branch and over the checked-out tree. `.gitleaks.toml`
+  allowlists only the deliberate fake token used by the leak tests.
+- **Credential-leak tests** (`test/leak.test.mjs`). The server runs with a
+  canary token and a fetch stub that answers every request with an error body
+  echoing the Authorization header. Every native tool is called, hostile ids
+  included, and the test fails if the canary shows up in stdout or stderr, or
+  if any request is not a `GET` to
+  `https://api.clickup.com`. Everything the
+  server writes passes through `redact()` in `src/index.mjs`.
+- **Dependency audit** (`scripts/audit-gate.mjs`). Fails on any high or
+  critical advisory in the runtime tree unless `.audit-allowlist.json` lists it
+  with a reason and an expiry date. An expired entry fails too.
 
 ## Supported versions
 
